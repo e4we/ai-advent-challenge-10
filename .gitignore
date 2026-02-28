@@ -1,0 +1,12 @@
+.env
+*.exe
+*.db
+/bin/
+/agent
+/agent.exe
+requirements.md
+/.claude
+history.db-wal
+history.db-shm
+/.features
+agent.exe~
