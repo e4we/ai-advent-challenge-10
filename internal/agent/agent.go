@@ -14,62 +14,44 @@ import (
 	"ai-advent-challenge-10/internal/config"
 	"ai-advent-challenge-10/internal/history"
 	"ai-advent-challenge-10/internal/stats"
+	"ai-advent-challenge-10/internal/strategy"
 )
 
 // Agent инкапсулирует клиент Anthropic API, историю диалога и статистику сессии.
 type Agent struct {
-	client    anthropic.Client
-	cfg       *config.Config
-	history   []anthropic.MessageParam
-	session   *stats.SessionStats
-	store     *history.Store
-	summaries []string // тексты summary в хронологическом порядке
+	client   anthropic.Client
+	cfg      *config.Config
+	history  []anthropic.MessageParam
+	session  *stats.SessionStats
+	store    *history.Store
+	strategy strategy.ContextStrategy
 }
 
-// New создаёт нового агента с переданной конфигурацией.
+// New создаёт нового агента с переданной конфигурацией и стратегией управления контекстом.
 // store может быть nil — тогда история не сохраняется на диск.
-func New(cfg *config.Config, store *history.Store) *Agent {
+func New(cfg *config.Config, store *history.Store, strat strategy.ContextStrategy) *Agent {
 	client := anthropic.NewClient(option.WithAPIKey(cfg.APIKey))
 	return &Agent{
-		client:  client,
-		cfg:     cfg,
-		history: make([]anthropic.MessageParam, 0),
-		session: &stats.SessionStats{},
-		store:   store,
+		client:   client,
+		cfg:      cfg,
+		history:  make([]anthropic.MessageParam, 0),
+		session:  &stats.SessionStats{},
+		store:    store,
+		strategy: strat,
 	}
 }
 
-// LoadHistory загружает сохранённую историю из Store в память.
-// При включённой компрессии загружает summaries и только сообщения после последнего summary.
+// LoadHistory загружает сохранённую историю из Store в память через стратегию.
 func (a *Agent) LoadHistory() error {
 	if a.store == nil {
 		return nil
 	}
 
-	if a.cfg.CompressionEnabled {
-		sums, err := a.store.LoadSummaries()
-		if err != nil {
-			return err
-		}
-		if len(sums) > 0 {
-			a.summaries = make([]string, len(sums))
-			var maxEndID int64
-			for i, s := range sums {
-				a.summaries[i] = s.Text
-				if s.EndMsgID > maxEndID {
-					maxEndID = s.EndMsgID
-				}
-			}
-			messages, err := a.store.LoadAfter(maxEndID)
-			if err != nil {
-				return err
-			}
-			a.history = messages
-			return nil
-		}
+	if err := a.strategy.LoadState(a.store); err != nil {
+		return err
 	}
 
-	messages, err := a.store.LoadAll()
+	messages, err := a.strategy.LoadMessages(a.store)
 	if err != nil {
 		return err
 	}
@@ -115,7 +97,6 @@ func (a *Agent) sendMessage(ctx context.Context, userMsg anthropic.MessageParam)
 	elapsed := time.Since(start)
 
 	if err != nil {
-		// Откат: убираем только что добавленное пользовательское сообщение
 		a.history = a.history[:len(a.history)-1]
 		return "", nil, fmtError(err)
 	}
@@ -132,7 +113,12 @@ func (a *Agent) sendMessage(ctx context.Context, userMsg anthropic.MessageParam)
 	reqStats := stats.NewRequestStats(a.cfg.Model, elapsed, resp.Usage.InputTokens, resp.Usage.OutputTokens)
 	a.session.Add(reqStats)
 
-	a.compressIfNeeded(ctx)
+	a.history = a.strategy.AfterResponse(ctx, a.client, strategy.AfterResponseConfig{
+		Model:        a.cfg.Model,
+		SummaryModel: a.cfg.SummaryModel,
+		MaxTokens:    a.cfg.MaxTokens,
+		Timeout:      a.cfg.Timeout,
+	}, a.history)
 
 	return text, reqStats, nil
 }
@@ -185,26 +171,45 @@ func (a *Agent) sendMessageStreaming(ctx context.Context, userMsg anthropic.Mess
 	reqStats := stats.NewRequestStats(a.cfg.Model, elapsed, inputTokens, outputTokens)
 	a.session.Add(reqStats)
 
-	a.compressIfNeeded(ctx)
+	a.history = a.strategy.AfterResponse(ctx, a.client, strategy.AfterResponseConfig{
+		Model:        a.cfg.Model,
+		SummaryModel: a.cfg.SummaryModel,
+		MaxTokens:    a.cfg.MaxTokens,
+		Timeout:      a.cfg.Timeout,
+	}, a.history)
 
 	return reqStats, nil
 }
 
-// ClearHistory очищает историю диалога (в памяти и в БД).
+// ClearHistory очищает историю диалога (в памяти и в БД), а также состояние стратегии.
 func (a *Agent) ClearHistory() error {
 	a.history = make([]anthropic.MessageParam, 0)
-	a.summaries = nil
 	if a.store != nil {
-		return a.store.Clear()
+		if err := a.store.Clear(); err != nil {
+			return err
+		}
 	}
-	return nil
+	return a.strategy.Clear(a.store)
 }
 
 // persistMessages сохраняет сообщения в Store. Ошибки логируются, но не прерывают работу.
+// При стратегии branching сохраняет в branch_messages если активна ветка.
 func (a *Agent) persistMessages(msgs ...anthropic.MessageParam) {
 	if a.store == nil {
 		return
 	}
+
+	if b, ok := a.strategy.(*strategy.Branching); ok {
+		if branchID, shouldBranch := b.ShouldPersistToBranch(); shouldBranch {
+			for _, msg := range msgs {
+				if err := a.store.SaveBranchMessage(branchID, msg); err != nil {
+					fmt.Fprintf(os.Stderr, "Предупреждение: не удалось сохранить сообщение ветки: %v\n", err)
+				}
+			}
+			return
+		}
+	}
+
 	for _, msg := range msgs {
 		if err := a.store.SaveMessage(msg); err != nil {
 			fmt.Fprintf(os.Stderr, "Предупреждение: не удалось сохранить сообщение: %v\n", err)
@@ -217,22 +222,77 @@ func (a *Agent) SessionStats() *stats.SessionStats {
 	return a.session
 }
 
+// Summaries возвращает тексты summaries (только для стратегии summary, иначе nil).
+func (a *Agent) Summaries() []string {
+	if ss, ok := a.strategy.(*strategy.SummaryStrategy); ok {
+		return ss.GetSummaries()
+	}
+	return nil
+}
+
+// IsSummaryStrategy возвращает true если активна стратегия summary.
+func (a *Agent) IsSummaryStrategy() bool {
+	_, ok := a.strategy.(*strategy.SummaryStrategy)
+	return ok
+}
+
+// --- Branching-методы ---
+
+// Checkpoint создаёт checkpoint в текущей позиции истории.
+func (a *Agent) Checkpoint(name string) error {
+	b, ok := a.strategy.(*strategy.Branching)
+	if !ok {
+		return fmt.Errorf("стратегия branching не активна")
+	}
+	return b.DoCheckpoint(name, len(a.history), a.store)
+}
+
+// Branch создаёт новую ветку от последнего checkpoint.
+func (a *Agent) Branch(name string) error {
+	b, ok := a.strategy.(*strategy.Branching)
+	if !ok {
+		return fmt.Errorf("стратегия branching не активна")
+	}
+	return b.DoBranch(name, a.store)
+}
+
+// Branches возвращает список имён веток и текущую ветку.
+func (a *Agent) Branches() ([]string, string) {
+	b, ok := a.strategy.(*strategy.Branching)
+	if !ok {
+		return nil, ""
+	}
+	return b.GetBranches()
+}
+
+// Checkout переключается на указанную ветку, заменяет историю.
+func (a *Agent) Checkout(name string) error {
+	b, ok := a.strategy.(*strategy.Branching)
+	if !ok {
+		return fmt.Errorf("стратегия branching не активна")
+	}
+	msgs, err := b.DoCheckout(name, a.store)
+	if err != nil {
+		return err
+	}
+	a.history = msgs
+	return nil
+}
+
 // buildParams собирает параметры запроса к API.
 func (a *Agent) buildParams() anthropic.MessageNewParams {
 	params := anthropic.MessageNewParams{
 		Model:     anthropic.Model(a.cfg.Model),
 		MaxTokens: int64(a.cfg.MaxTokens),
-		Messages:  a.history,
+		Messages:  a.strategy.PrepareMessages(a.history),
 	}
 
-	// Собираем system prompt: пользовательский промпт + summaries
 	var systemParts []string
 	if a.cfg.SystemPrompt != "" {
 		systemParts = append(systemParts, a.cfg.SystemPrompt)
 	}
-	if len(a.summaries) > 0 {
-		block := strings.Join(a.summaries, "\n---\n")
-		systemParts = append(systemParts, "<conversation_summary>\n"+block+"\n</conversation_summary>")
+	if extra := a.strategy.PrepareSystemExtra(); extra != "" {
+		systemParts = append(systemParts, extra)
 	}
 	if len(systemParts) > 0 {
 		params.System = []anthropic.TextBlockParam{
@@ -244,119 +304,6 @@ func (a *Agent) buildParams() anthropic.MessageNewParams {
 		params.Temperature = anthropic.Float(*a.cfg.Temperature)
 	}
 	return params
-}
-
-// compressIfNeeded проверяет необходимость компрессии и выполняет её.
-// Вызывается синхронно после успешного API-ответа.
-func (a *Agent) compressIfNeeded(ctx context.Context) {
-	if !a.cfg.CompressionEnabled {
-		return
-	}
-	if len(a.history) <= a.cfg.TailSize+a.cfg.ChunkSize {
-		return
-	}
-
-	// Архивная зона: всё кроме последних TailSize сообщений
-	archiveEnd := len(a.history) - a.cfg.TailSize
-
-	// Суммаризируем полными chunk'ами
-	for archiveEnd >= a.cfg.ChunkSize {
-		chunk := a.history[:a.cfg.ChunkSize]
-
-		summary, err := a.summarize(ctx, chunk)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Предупреждение: ошибка суммаризации, пропуск компрессии: %v\n", err)
-			return
-		}
-
-		a.persistSummary(summary, a.cfg.ChunkSize)
-		a.summaries = append(a.summaries, summary)
-
-		// Удаляем chunk из in-memory истории (не из SQLite)
-		a.history = a.history[a.cfg.ChunkSize:]
-		archiveEnd -= a.cfg.ChunkSize
-	}
-}
-
-// summarize отправляет группу сообщений на суммаризацию через API.
-func (a *Agent) summarize(ctx context.Context, messages []anthropic.MessageParam) (string, error) {
-	var sb strings.Builder
-	for i, msg := range messages {
-		role := string(msg.Role)
-		text := extractTextFromParam(msg)
-		if i > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString(role)
-		sb.WriteString(": ")
-		sb.WriteString(text)
-	}
-
-	model := a.cfg.Model
-	if a.cfg.SummaryModel != "" {
-		model = a.cfg.SummaryModel
-	}
-
-	prompt := "Кратко суммаризируй следующий фрагмент диалога. Сохрани ключевые факты, решения и контекст. Ответ дай одним абзацем на том же языке, на котором вёлся диалог."
-
-	reqCtx, cancel := context.WithTimeout(ctx, a.cfg.Timeout)
-	defer cancel()
-
-	resp, err := a.client.Messages.New(reqCtx, anthropic.MessageNewParams{
-		Model:     anthropic.Model(model),
-		MaxTokens: 1024,
-		System: []anthropic.TextBlockParam{
-			{Text: prompt},
-		},
-		Messages: []anthropic.MessageParam{
-			anthropic.NewUserMessage(anthropic.NewTextBlock(sb.String())),
-		},
-	})
-	if err != nil {
-		return "", fmtError(err)
-	}
-
-	return extractText(resp.Content), nil
-}
-
-// persistSummary сохраняет summary в SQLite если store доступен.
-// count — количество сообщений в chunk'е, которые были в начале a.history до удаления.
-func (a *Agent) persistSummary(text string, count int) {
-	if a.store == nil {
-		return
-	}
-
-	// Пересчитаем offset: сумма msg_count из всех предыдущих summaries в БД
-	var compressedCount int
-	sums, err := a.store.LoadSummaries()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Предупреждение: не удалось загрузить summaries для offset: %v\n", err)
-		return
-	}
-	for _, s := range sums {
-		compressedCount += s.MsgCount
-	}
-
-	startID, err := a.store.MessageIDAt(compressedCount)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Предупреждение: не удалось получить start_msg_id: %v\n", err)
-		return
-	}
-
-	endID, err := a.store.MessageIDAt(compressedCount + count - 1)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Предупреждение: не удалось получить end_msg_id: %v\n", err)
-		return
-	}
-
-	if err := a.store.SaveSummary(text, startID, endID, count); err != nil {
-		fmt.Fprintf(os.Stderr, "Предупреждение: не удалось сохранить summary: %v\n", err)
-	}
-}
-
-// Summaries возвращает тексты summaries для использования в ContextInfo.
-func (a *Agent) Summaries() []string {
-	return a.summaries
 }
 
 // extractText извлекает текст из блоков контента ответа.

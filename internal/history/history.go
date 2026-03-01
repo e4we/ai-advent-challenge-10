@@ -14,7 +14,7 @@ type Store struct {
 	db *sql.DB
 }
 
-// Open открывает (или создаёт) БД по указанному пути, включает WAL и создаёт таблицу.
+// Open открывает (или создаёт) БД по указанному пути, включает WAL и создаёт таблицы.
 func Open(dbPath string) (*Store, error) {
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -53,6 +53,44 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("не удалось создать таблицу summaries: %w", err)
 	}
 
+	const createFacts = `
+		CREATE TABLE IF NOT EXISTS facts (
+			id         INTEGER PRIMARY KEY AUTOINCREMENT,
+			key        TEXT NOT NULL UNIQUE,
+			value      TEXT NOT NULL,
+			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`
+	if _, err := db.Exec(createFacts); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("не удалось создать таблицу facts: %w", err)
+	}
+
+	const createBranches = `
+		CREATE TABLE IF NOT EXISTS branches (
+			id              INTEGER PRIMARY KEY AUTOINCREMENT,
+			name            TEXT NOT NULL UNIQUE,
+			checkpoint_idx  INTEGER NOT NULL,
+			created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`
+	if _, err := db.Exec(createBranches); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("не удалось создать таблицу branches: %w", err)
+	}
+
+	const createBranchMessages = `
+		CREATE TABLE IF NOT EXISTS branch_messages (
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			branch_id    INTEGER NOT NULL REFERENCES branches(id),
+			role         TEXT NOT NULL,
+			content      TEXT NOT NULL,
+			message_json TEXT NOT NULL,
+			created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`
+	if _, err := db.Exec(createBranchMessages); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("не удалось создать таблицу branch_messages: %w", err)
+	}
+
 	return &Store{db: db}, nil
 }
 
@@ -89,32 +127,41 @@ func (s *Store) LoadAll() ([]anthropic.MessageParam, error) {
 	}
 	defer rows.Close()
 
-	var messages []anthropic.MessageParam
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return nil, fmt.Errorf("ошибка сканирования строки: %w", err)
-		}
-		var msg anthropic.MessageParam
-		if err := json.Unmarshal([]byte(raw), &msg); err != nil {
-			return nil, fmt.Errorf("ошибка десериализации сообщения: %w", err)
-		}
-		messages = append(messages, msg)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("ошибка итерации по строкам: %w", err)
-	}
-
-	return messages, nil
+	return scanMessages(rows)
 }
 
-// Clear удаляет все сообщения и summaries из БД.
-func (s *Store) Clear() error {
-	if _, err := s.db.Exec("DELETE FROM messages"); err != nil {
-		return fmt.Errorf("ошибка очистки истории в БД: %w", err)
+// LoadFirst загружает первые n сообщений из БД.
+func (s *Store) LoadFirst(n int) ([]anthropic.MessageParam, error) {
+	rows, err := s.db.Query("SELECT message_json FROM messages ORDER BY id ASC LIMIT ?", n)
+	if err != nil {
+		return nil, fmt.Errorf("ошибка чтения из БД: %w", err)
 	}
-	if _, err := s.db.Exec("DELETE FROM summaries"); err != nil {
-		return fmt.Errorf("ошибка очистки summaries в БД: %w", err)
+	defer rows.Close()
+
+	return scanMessages(rows)
+}
+
+// LoadLast загружает последние n сообщений из БД в хронологическом порядке.
+func (s *Store) LoadLast(n int) ([]anthropic.MessageParam, error) {
+	rows, err := s.db.Query(
+		"SELECT message_json FROM (SELECT id, message_json FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+		n,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("ошибка чтения из БД: %w", err)
+	}
+	defer rows.Close()
+
+	return scanMessages(rows)
+}
+
+// Clear удаляет все сообщения, summaries, facts и ветки из БД.
+func (s *Store) Clear() error {
+	tables := []string{"branch_messages", "branches", "facts", "summaries", "messages"}
+	for _, t := range tables {
+		if _, err := s.db.Exec("DELETE FROM " + t); err != nil {
+			return fmt.Errorf("ошибка очистки таблицы %s в БД: %w", t, err)
+		}
 	}
 	return nil
 }
@@ -175,6 +222,178 @@ func (s *Store) LoadAfter(afterID int64) ([]anthropic.MessageParam, error) {
 	}
 	defer rows.Close()
 
+	return scanMessages(rows)
+}
+
+// MessageIDAt возвращает id сообщения по его порядковому номеру (0-based offset).
+func (s *Store) MessageIDAt(offset int) (int64, error) {
+	var id int64
+	err := s.db.QueryRow("SELECT id FROM messages ORDER BY id ASC LIMIT 1 OFFSET ?", offset).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("ошибка получения id сообщения по offset %d: %w", offset, err)
+	}
+	return id, nil
+}
+
+// --- Facts ---
+
+// SaveFact сохраняет факт (INSERT OR REPLACE).
+func (s *Store) SaveFact(key, value string) error {
+	_, err := s.db.Exec(
+		"INSERT OR REPLACE INTO facts (key, value, updated_at) VALUES (?, ?, datetime('now'))",
+		key, value,
+	)
+	if err != nil {
+		return fmt.Errorf("ошибка сохранения факта: %w", err)
+	}
+	return nil
+}
+
+// DeleteFact удаляет факт по ключу.
+func (s *Store) DeleteFact(key string) error {
+	_, err := s.db.Exec("DELETE FROM facts WHERE key = ?", key)
+	if err != nil {
+		return fmt.Errorf("ошибка удаления факта: %w", err)
+	}
+	return nil
+}
+
+// LoadFacts загружает все факты в виде map[key]value.
+func (s *Store) LoadFacts() (map[string]string, error) {
+	rows, err := s.db.Query("SELECT key, value FROM facts")
+	if err != nil {
+		return nil, fmt.Errorf("ошибка чтения фактов: %w", err)
+	}
+	defer rows.Close()
+
+	facts := make(map[string]string)
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, fmt.Errorf("ошибка сканирования факта: %w", err)
+		}
+		facts[key] = value
+	}
+	return facts, rows.Err()
+}
+
+// ClearFacts удаляет все факты из БД.
+func (s *Store) ClearFacts() error {
+	if _, err := s.db.Exec("DELETE FROM facts"); err != nil {
+		return fmt.Errorf("ошибка очистки фактов: %w", err)
+	}
+	return nil
+}
+
+// --- Branches ---
+
+// BranchRecord представляет запись ветки в БД.
+type BranchRecord struct {
+	ID            int64
+	Name          string
+	CheckpointIdx int
+}
+
+// CreateBranch создаёт новую ветку с указанным checkpointIdx.
+func (s *Store) CreateBranch(name string, checkpointIdx int) (int64, error) {
+	res, err := s.db.Exec(
+		"INSERT INTO branches (name, checkpoint_idx) VALUES (?, ?)",
+		name, checkpointIdx,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("ошибка создания ветки: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("ошибка получения id ветки: %w", err)
+	}
+	return id, nil
+}
+
+// LoadBranches загружает все ветки из БД.
+func (s *Store) LoadBranches() ([]BranchRecord, error) {
+	rows, err := s.db.Query("SELECT id, name, checkpoint_idx FROM branches ORDER BY id ASC")
+	if err != nil {
+		return nil, fmt.Errorf("ошибка чтения веток: %w", err)
+	}
+	defer rows.Close()
+
+	var branches []BranchRecord
+	for rows.Next() {
+		var b BranchRecord
+		if err := rows.Scan(&b.ID, &b.Name, &b.CheckpointIdx); err != nil {
+			return nil, fmt.Errorf("ошибка сканирования ветки: %w", err)
+		}
+		branches = append(branches, b)
+	}
+	return branches, rows.Err()
+}
+
+// SaveBranchMessage сохраняет сообщение в ветке.
+func (s *Store) SaveBranchMessage(branchID int64, msg anthropic.MessageParam) error {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return fmt.Errorf("ошибка сериализации сообщения ветки: %w", err)
+	}
+
+	role := string(msg.Role)
+	content := extractContent(msg)
+
+	_, err = s.db.Exec(
+		"INSERT INTO branch_messages (branch_id, role, content, message_json) VALUES (?, ?, ?, ?)",
+		branchID, role, content, string(data),
+	)
+	if err != nil {
+		return fmt.Errorf("ошибка записи сообщения ветки: %w", err)
+	}
+	return nil
+}
+
+// LoadBranchMessages загружает сообщения указанной ветки.
+func (s *Store) LoadBranchMessages(branchID int64) ([]anthropic.MessageParam, error) {
+	rows, err := s.db.Query(
+		"SELECT message_json FROM branch_messages WHERE branch_id = ? ORDER BY id ASC",
+		branchID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("ошибка чтения сообщений ветки: %w", err)
+	}
+	defer rows.Close()
+
+	return scanMessages(rows)
+}
+
+// ClearBranches удаляет все ветки и их сообщения из БД.
+func (s *Store) ClearBranches() error {
+	if _, err := s.db.Exec("DELETE FROM branch_messages"); err != nil {
+		return fmt.Errorf("ошибка очистки сообщений веток: %w", err)
+	}
+	if _, err := s.db.Exec("DELETE FROM branches"); err != nil {
+		return fmt.Errorf("ошибка очистки веток: %w", err)
+	}
+	return nil
+}
+
+// DeleteBranch удаляет ветку и её сообщения по имени.
+func (s *Store) DeleteBranch(name string) error {
+	var branchID int64
+	err := s.db.QueryRow("SELECT id FROM branches WHERE name = ?", name).Scan(&branchID)
+	if err != nil {
+		return fmt.Errorf("ветка %q не найдена: %w", name, err)
+	}
+
+	if _, err := s.db.Exec("DELETE FROM branch_messages WHERE branch_id = ?", branchID); err != nil {
+		return fmt.Errorf("ошибка удаления сообщений ветки: %w", err)
+	}
+	if _, err := s.db.Exec("DELETE FROM branches WHERE id = ?", branchID); err != nil {
+		return fmt.Errorf("ошибка удаления ветки: %w", err)
+	}
+	return nil
+}
+
+// --- helpers ---
+
+func scanMessages(rows *sql.Rows) ([]anthropic.MessageParam, error) {
 	var messages []anthropic.MessageParam
 	for rows.Next() {
 		var raw string
@@ -187,17 +406,10 @@ func (s *Store) LoadAfter(afterID int64) ([]anthropic.MessageParam, error) {
 		}
 		messages = append(messages, msg)
 	}
-	return messages, rows.Err()
-}
-
-// MessageIDAt возвращает id сообщения по его порядковому номеру (0-based offset).
-func (s *Store) MessageIDAt(offset int) (int64, error) {
-	var id int64
-	err := s.db.QueryRow("SELECT id FROM messages ORDER BY id ASC LIMIT 1 OFFSET ?", offset).Scan(&id)
-	if err != nil {
-		return 0, fmt.Errorf("ошибка получения id сообщения по offset %d: %w", offset, err)
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("ошибка итерации по строкам: %w", err)
 	}
-	return id, nil
+	return messages, nil
 }
 
 // extractContent извлекает текстовое содержимое из MessageParam для человекочитаемого поля.

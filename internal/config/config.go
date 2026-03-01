@@ -18,11 +18,16 @@ type Config struct {
 	Streaming    bool
 	DBPath       string
 
-	// Компрессия контекста
+	// Компрессия контекста (для стратегии summary)
 	CompressionEnabled bool   // AGENT_COMPRESSION, default: false
 	TailSize           int    // AGENT_TAIL_SIZE, default: 20
 	ChunkSize          int    // AGENT_CHUNK_SIZE, default: 10
 	SummaryModel       string // AGENT_SUMMARY_MODEL, default: "" (= основная модель)
+
+	// Стратегия управления контекстом
+	Strategy   string // AGENT_STRATEGY: "summary" (default), "sliding_window", "sticky_facts", "branching"
+	WindowSize int    // AGENT_WINDOW_SIZE: размер окна для sliding_window и sticky_facts, default: 20
+	FactsModel string // AGENT_FACTS_MODEL: модель для извлечения фактов, default: "" (= основная)
 }
 
 const (
@@ -34,6 +39,8 @@ const (
 	defaultCompressionEnabled = false
 	defaultTailSize           = 20
 	defaultChunkSize          = 10
+	defaultStrategy           = "summary"
+	defaultWindowSize         = 20
 )
 
 // Load загружает конфигурацию: сначала .env, потом переменные окружения.
@@ -126,6 +133,25 @@ func Load() (*Config, error) {
 
 	summaryModel := os.Getenv("AGENT_SUMMARY_MODEL")
 
+	strat := envDefault("AGENT_STRATEGY", defaultStrategy)
+	validStrategies := map[string]bool{
+		"summary": true, "sliding_window": true, "sticky_facts": true, "branching": true,
+	}
+	if !validStrategies[strat] {
+		return nil, fmt.Errorf("неизвестная стратегия AGENT_STRATEGY=%q: допустимые значения: summary, sliding_window, sticky_facts, branching", strat)
+	}
+
+	windowSize := defaultWindowSize
+	if v := os.Getenv("AGENT_WINDOW_SIZE"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("неверное значение AGENT_WINDOW_SIZE=%q: ожидается положительное число", v)
+		}
+		windowSize = n
+	}
+
+	factsModel := os.Getenv("AGENT_FACTS_MODEL")
+
 	return &Config{
 		APIKey:             apiKey,
 		Model:              model,
@@ -139,6 +165,9 @@ func Load() (*Config, error) {
 		TailSize:           tailSize,
 		ChunkSize:          chunkSize,
 		SummaryModel:       summaryModel,
+		Strategy:           strat,
+		WindowSize:         windowSize,
+		FactsModel:         factsModel,
 	}, nil
 }
 

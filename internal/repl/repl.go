@@ -6,16 +6,18 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 
 	"ai-advent-challenge-10/internal/agent"
 	"ai-advent-challenge-10/internal/config"
 	"ai-advent-challenge-10/internal/history"
+	"ai-advent-challenge-10/internal/strategy"
 )
 
 // Run запускает интерактивный REPL-цикл.
-func Run(cfg *config.Config) {
+func Run(cfg *config.Config, strat strategy.ContextStrategy) {
 	store, err := history.Open(cfg.DBPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Предупреждение: не удалось открыть БД истории: %v\n", err)
@@ -24,7 +26,7 @@ func Run(cfg *config.Config) {
 		defer store.Close()
 	}
 
-	ag := agent.New(cfg, store)
+	ag := agent.New(cfg, store, strat)
 
 	if err := ag.LoadHistory(); err != nil {
 		fmt.Fprintf(os.Stderr, "Предупреждение: не удалось загрузить историю: %v\n", err)
@@ -32,7 +34,7 @@ func Run(cfg *config.Config) {
 		fmt.Printf("Восстановлена история диалога (%d сообщений).\n", ag.HistoryLen())
 	}
 
-	printBanner(cfg)
+	printBanner(cfg, ag.StrategyName())
 
 	// Graceful shutdown: перехватываем Ctrl+C и SIGTERM
 	sigCh := make(chan os.Signal, 1)
@@ -127,10 +129,65 @@ func handleCommand(ctx context.Context, input string, ag *agent.Agent, cfg *conf
 		handleFileCommand(ctx, parts, ag, cfg)
 
 	case "/showsummary":
-		printSummaries(ag.Summaries())
+		if !ag.IsSummaryStrategy() {
+			fmt.Printf("Команда /showsummary доступна только при стратегии 'summary'. Текущая стратегия: %s\n", ag.StrategyName())
+		} else {
+			printSummaries(ag.Summaries())
+		}
+
+	case "/checkpoint":
+		name := ""
+		if len(parts) > 1 {
+			name = parts[1]
+		}
+		if err := ag.Checkpoint(name); err != nil {
+			fmt.Fprintf(os.Stderr, "Ошибка: %v\n", err)
+		} else {
+			fmt.Println("Checkpoint создан.")
+		}
+
+	case "/branch":
+		if len(parts) < 2 {
+			fmt.Println("Использование: /branch <имя>")
+		} else {
+			if err := ag.Branch(parts[1]); err != nil {
+				fmt.Fprintf(os.Stderr, "Ошибка: %v\n", err)
+			} else {
+				fmt.Printf("Ветка %q создана. Переключено на неё.\n", parts[1])
+			}
+		}
+
+	case "/branches":
+		names, current := ag.Branches()
+		if names == nil {
+			fmt.Println("Стратегия branching не активна.")
+		} else if len(names) == 0 {
+			fmt.Println("Нет веток. Создайте checkpoint с помощью /checkpoint.")
+		} else {
+			sort.Strings(names)
+			fmt.Println("Ветки:")
+			for _, name := range names {
+				marker := "  "
+				if name == current {
+					marker = "* "
+				}
+				fmt.Printf("  %s%s\n", marker, name)
+			}
+		}
+
+	case "/checkout":
+		if len(parts) < 2 {
+			fmt.Println("Использование: /checkout <имя>")
+		} else {
+			if err := ag.Checkout(parts[1]); err != nil {
+				fmt.Fprintf(os.Stderr, "Ошибка: %v\n", err)
+			} else {
+				fmt.Printf("Переключено на ветку %q.\n", parts[1])
+			}
+		}
 
 	case "/help":
-		printHelp()
+		printHelp(ag.StrategyName())
 
 	default:
 		fmt.Printf("Неизвестная команда: %s\nВведите /help для справки.\n", parts[0])
@@ -181,7 +238,7 @@ func handleFileCommand(ctx context.Context, parts []string, ag *agent.Agent, cfg
 	}
 }
 
-func printBanner(cfg *config.Config) {
+func printBanner(cfg *config.Config, strategyName string) {
 	streaming := "вкл"
 	if !cfg.Streaming {
 		streaming = "выкл"
@@ -210,8 +267,9 @@ func printBanner(cfg *config.Config) {
 	fmt.Printf("Таймаут:         %s\n", cfg.Timeout)
 	fmt.Printf("Стриминг:        %s\n", streaming)
 	fmt.Printf("Системный пр.:   %s\n", sysStr)
+	fmt.Printf("Стратегия:       %s\n", strategyName)
 
-	if cfg.CompressionEnabled {
+	if strategyName == "summary" && cfg.CompressionEnabled {
 		fmt.Printf("Компрессия:      вкл (tail=%d, chunk=%d)\n", cfg.TailSize, cfg.ChunkSize)
 	}
 
@@ -219,15 +277,24 @@ func printBanner(cfg *config.Config) {
 	fmt.Println("Введите запрос или /help для справки.")
 }
 
-func printHelp() {
+func printHelp(strategyName string) {
 	fmt.Println("Доступные команды:")
 	fmt.Println("  /help                  — показать эту справку")
 	fmt.Println("  /file <путь> [промпт]  — отправить файл (текст/PDF) в контекст")
 	fmt.Println("  /clear                 — очистить историю диалога")
 	fmt.Println("  /stats                 — показать статистику сессии")
 	fmt.Println("  /context               — показать использование контекстного окна")
-	fmt.Println("  /showsummary           — показать содержимое summaries")
+	fmt.Println("  /showsummary           — показать содержимое summaries (только для summary)")
 	fmt.Println("  /exit                  — выйти из программы")
+
+	if strategyName == "branching" {
+		fmt.Println()
+		fmt.Println("Команды ветвления (branching):")
+		fmt.Println("  /checkpoint [имя]      — создать точку ветвления")
+		fmt.Println("  /branch <имя>          — создать ветку от последнего checkpoint")
+		fmt.Println("  /branches              — показать список веток")
+		fmt.Println("  /checkout <имя>        — переключиться на ветку")
+	}
 }
 
 // printSummaries выводит содержимое summaries компрессии.
@@ -253,12 +320,18 @@ func printContext(info *agent.ContextInfo) {
 	fmt.Println()
 	fmt.Println("Использование контекста")
 	fmt.Println("───────────────────────────────────────")
-	fmt.Printf("Модель: %s\n", info.Model)
+	fmt.Printf("Модель:    %s\n", info.Model)
+	fmt.Printf("Стратегия: %s\n", agent.FormatStrategyInfo(info.StrategyInfo))
 
 	if info.WindowKnown {
-		fmt.Printf("Окно:   %s токенов\n", formatTokenCount(info.ContextWindow))
+		fmt.Printf("Окно:      %s токенов\n", formatTokenCount(info.ContextWindow))
 	} else {
-		fmt.Println("Окно:   неизвестно")
+		fmt.Println("Окно:      неизвестно")
+	}
+
+	// Дополнительные строки от стратегии
+	for _, line := range info.StrategyInfo.ExtraLines {
+		fmt.Printf("           %s\n", line)
 	}
 
 	fmt.Println()

@@ -1,12 +1,14 @@
 package agent
 
 import (
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/anthropics/anthropic-sdk-go"
 
 	"ai-advent-challenge-10/internal/pricing"
+	"ai-advent-challenge-10/internal/strategy"
 )
 
 // ContextInfo содержит разбивку использования контекстного окна.
@@ -19,13 +21,13 @@ type ContextInfo struct {
 	LastInputTokens int64
 
 	// Эвристическая оценка компонентов (токены).
-	SystemPromptEst int
-	UserMessagesEst int
-	AssistantMsgEst int
-	SummaryEst      int
-	UserMsgCount    int
+	SystemPromptEst   int
+	UserMessagesEst   int
+	AssistantMsgEst   int
+	SummaryEst        int
+	UserMsgCount      int
 	AssistantMsgCount int
-	TotalEstimated  int // сумма всех компонентов
+	TotalEstimated    int
 
 	// Масштабированные значения (пропорционально LastInputTokens если доступен).
 	SystemPromptScaled int
@@ -33,12 +35,13 @@ type ContextInfo struct {
 	AssistantMsgScaled int
 	SummaryScaled      int
 	TotalScaled        int
-	HasAccurateTotal   bool // true если есть LastInputTokens
+	HasAccurateTotal   bool
 
-	// Компрессия
-	SummaryCount       int  // количество summaries
-	CompressionActive  bool // компрессия включена и есть summaries
-	CompressedMsgCount int  // кол-во сообщений, заменённых summaries
+	// Данные стратегии
+	StrategyInfo       strategy.StrategyDisplayInfo
+	CompressionActive  bool
+	SummaryCount       int
+	CompressedMsgCount int
 }
 
 // ContextInfo собирает информацию об использовании контекстного окна.
@@ -53,31 +56,28 @@ func (a *Agent) ContextInfo() *ContextInfo {
 
 	info.LastInputTokens = a.session.LastInputTokens
 
+	// Данные стратегии
+	si := a.strategy.StrategyInfo()
+	info.StrategyInfo = si
+	if si.SummaryCount > 0 {
+		info.CompressionActive = true
+		info.SummaryCount = si.SummaryCount
+		info.CompressedMsgCount = si.CompressedMsgs
+	}
+
+	// Оцениваем компоненты раздельно (как в оригинале):
+	// SystemPromptEst — только cfg.SystemPrompt, SummaryEst — только extra от стратегии.
+	// Это обеспечивает корректную разбивку в /context без двойного учёта.
 	if a.cfg.SystemPrompt != "" {
 		info.SystemPromptEst = estimateTokens(a.cfg.SystemPrompt)
 	}
-
-	// Учёт summaries
-	if len(a.summaries) > 0 {
-		info.CompressionActive = true
-		info.SummaryCount = len(a.summaries)
-		for _, s := range a.summaries {
-			info.SummaryEst += estimateTokens(s)
-		}
-		// summaries вставляются в system prompt с обёрткой
-		info.SummaryEst += estimateTokens("<conversation_summary>\n\n</conversation_summary>")
-		info.SummaryEst += estimateTokens("---\n") * (len(a.summaries) - 1)
-		// Считаем сжатые сообщения через store
-		if a.store != nil {
-			if sums, err := a.store.LoadSummaries(); err == nil {
-				for _, s := range sums {
-					info.CompressedMsgCount += s.MsgCount
-				}
-			}
-		}
+	if extra := a.strategy.PrepareSystemExtra(); extra != "" {
+		info.SummaryEst = estimateTokens(extra)
 	}
 
-	for _, msg := range a.history {
+	// Используем сообщения, которые реально отправляются в API
+	messages := a.strategy.PrepareMessages(a.history)
+	for _, msg := range messages {
 		text := extractTextFromParam(msg)
 		est := estimateTokens(text)
 		switch string(msg.Role) {
@@ -90,7 +90,7 @@ func (a *Agent) ContextInfo() *ContextInfo {
 		}
 	}
 
-	info.TotalEstimated = info.SystemPromptEst + info.UserMessagesEst + info.AssistantMsgEst + info.SummaryEst
+	info.TotalEstimated = info.SystemPromptEst + info.SummaryEst + info.UserMessagesEst + info.AssistantMsgEst
 
 	if info.LastInputTokens > 0 && info.TotalEstimated > 0 {
 		info.HasAccurateTotal = true
@@ -111,9 +111,17 @@ func (a *Agent) ContextInfo() *ContextInfo {
 	return info
 }
 
+// StrategyName возвращает имя активной стратегии.
+func (a *Agent) StrategyName() string {
+	return a.strategy.Name()
+}
+
+// StrategyExtraLines возвращает дополнительные строки от стратегии для /context.
+func (a *Agent) StrategyExtraLines() []string {
+	return a.strategy.StrategyInfo().ExtraLines
+}
+
 // estimateTokens — эвристическая оценка количества токенов в тексте.
-// 1 руна ≈ 1 токен — грубая оценка, но при масштабировании по API-данным
-// важны пропорции между компонентами, а не абсолютные значения.
 func estimateTokens(text string) int {
 	return utf8.RuneCountInString(text)
 }
@@ -134,4 +142,31 @@ func extractTextFromParam(msg anthropic.MessageParam) string {
 		}
 	}
 	return sb.String()
+}
+
+// formatStrategyInfo форматирует информацию о стратегии для отображения.
+func formatStrategyInfo(si strategy.StrategyDisplayInfo) string {
+	switch si.Name {
+	case "branching":
+		if si.BranchName != "" {
+			return fmt.Sprintf("branching (ветка: %s, всего: %d)", si.BranchName, si.BranchCount)
+		}
+		return "branching"
+	case "sticky_facts":
+		return fmt.Sprintf("sticky_facts (фактов: %d)", si.FactCount)
+	case "sliding_window":
+		return "sliding_window"
+	case "summary":
+		if si.SummaryCount > 0 {
+			return fmt.Sprintf("summary (summaries: %d, сжато: %d)", si.SummaryCount, si.CompressedMsgs)
+		}
+		return "summary"
+	default:
+		return si.Name
+	}
+}
+
+// FormatStrategyInfo — публичная версия для repl.
+func FormatStrategyInfo(si strategy.StrategyDisplayInfo) string {
+	return formatStrategyInfo(si)
 }
