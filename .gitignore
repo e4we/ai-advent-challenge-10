@@ -10,3 +10,4 @@ history.db-wal
 history.db-shm
 /.features
 agent.exe~
+/test-results

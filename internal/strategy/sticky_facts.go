@@ -204,22 +204,32 @@ func (s *StickyFacts) updateFacts(ctx context.Context, client anthropic.Client, 
 		return nil
 	}
 
-	var updated map[string]string
-	if err := json.Unmarshal([]byte(jsonStr), &updated); err != nil {
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(jsonStr), &raw); err != nil {
 		return fmt.Errorf("ошибка парсинга фактов: %w", err)
 	}
 
 	// Обновляем факты и сохраняем в БД
-	for k, v := range updated {
-		if v == "" {
+	for k, v := range raw {
+		var str string
+		switch val := v.(type) {
+		case string:
+			str = val
+		case nil:
+			str = ""
+		default:
+			str = fmt.Sprintf("%v", val)
+		}
+
+		if str == "" {
 			delete(s.facts, k)
 			if s.store != nil {
 				_ = s.store.DeleteFact(k)
 			}
 		} else {
-			s.facts[k] = v
+			s.facts[k] = str
 			if s.store != nil {
-				if err := s.store.SaveFact(k, v); err != nil {
+				if err := s.store.SaveFact(k, str); err != nil {
 					fmt.Fprintf(os.Stderr, "Предупреждение: не удалось сохранить факт: %v\n", err)
 				}
 			}
